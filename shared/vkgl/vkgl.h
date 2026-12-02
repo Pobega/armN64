@@ -80,3 +80,6 @@ bool vkglOrdered(void);
 // vkglPicture submits the work and gives the image to pass to the frontend, in layout.
 unsigned vkglFrontendFramebuffer(int width, int height);
 bool vkglPicture(VkImage* image, VkImageView* view, VkImageLayout* layout, VkImageViewCreateInfo* info);
+// Exports the picture drawn to vkglFrontendFramebuffer as a linear dma-buf image, waiting for Vulkan
+// to finish writing it so another API (e.g. a GLES frontend) can import and blit it directly.
+bool vkglPictureShared(struct VkglSharedImage* out, unsigned* index);

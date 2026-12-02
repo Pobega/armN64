@@ -280,6 +280,7 @@ static struct Vkgl {
 	bool active, external;
 	char renderer[256];
 	struct VkglFrontend frontend;
+	PFN_vkGetInstanceProcAddr getInstanceProcAddr;
 	void* library;
 	VkInstance instance;
 	VkPhysicalDevice gpu;
@@ -968,6 +969,7 @@ static bool ownDevice(char* error, size_t errorSize) {
 	if (!vkCreateInstance || vkCreateInstance(&info, NULL, &V.instance) != VK_SUCCESS || !loadInstance(get)) {
 		return fail(error, errorSize, "no Vulkan instance");
 	}
+	V.getInstanceProcAddr = get;
 	VkPhysicalDevice gpus[16];
 	uint32_t const count = listPhysicalDevices(vkEnumeratePhysicalDevices, V.instance, gpus, 16);
 	int best = -1, bestRank = -1;
@@ -997,8 +999,34 @@ static bool ownDevice(char* error, size_t errorSize) {
 	VkDeviceQueueCreateInfo queue = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.queueFamily, 1, &priority };
 	struct Ordering o;
 	V.ordered = ordering(V.instance, get, V.gpu, &o);
+	const char* devExts[16];
+	uint32_t devExtCount = 0;
+	if (V.ordered) {
+		devExts[devExtCount++] = o.extension;
+	}
+	PFN_vkEnumerateDeviceExtensionProperties deviceExtensions =
+	    (PFN_vkEnumerateDeviceExtensionProperties) get(V.instance, "vkEnumerateDeviceExtensionProperties");
+	uint32_t avail = 0;
+	if (deviceExtensions && deviceExtensions(V.gpu, NULL, &avail, NULL) == VK_SUCCESS && avail) {
+		VkExtensionProperties* exts = calloc(avail, sizeof(*exts));
+		if (exts && deviceExtensions(V.gpu, NULL, &avail, exts) == VK_SUCCESS) {
+			static const char* const shareExts[] = {
+				"VK_KHR_external_memory", "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+				"VK_KHR_dedicated_allocation", "VK_KHR_get_memory_requirements2",
+			};
+			for (size_t s = 0; s < sizeof(shareExts) / sizeof(*shareExts) && devExtCount < 16; ++s) {
+				for (uint32_t i = 0; i < avail; ++i) {
+					if (!strcmp(exts[i].extensionName, shareExts[s])) {
+						devExts[devExtCount++] = shareExts[s];
+						break;
+					}
+				}
+			}
+		}
+		free(exts);
+	}
 	VkDeviceCreateInfo dev = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, V.ordered ? &o.order : NULL, 0, 1, &queue, 0, NULL,
-		                       V.ordered ? 1u : 0u, V.ordered ? &o.extension : NULL, NULL };
+		                       devExtCount, devExtCount ? devExts : NULL, NULL };
 	if (vkCreateDevice(V.gpu, &dev, NULL, &V.device) != VK_SUCCESS || !loadDevice()) {
 		return fail(error, errorSize, "no Vulkan device");
 	}
@@ -1021,6 +1049,7 @@ bool vkglCreate(const struct VkglFrontend* frontend, char* error, size_t errorSi
 	if (frontend) {
 		V.external = true;
 		V.frontend = *frontend;
+		V.getInstanceProcAddr = frontend->getInstanceProcAddr;
 		V.instance = frontend->instance, V.gpu = frontend->gpu, V.device = frontend->device, V.queue = frontend->queue;
 		V.queueFamily = frontend->queueFamily;
 		V.ordered = frontend->device == orderedDevice;
@@ -3233,18 +3262,30 @@ static bool sharedPictureMake(int index, unsigned width, unsigned height) {
 		imageFree(img);
 	}
 	V.sharedPicture[index].fd = -1;
-	PFN_vkGetPhysicalDeviceImageFormatProperties2 properties = (void*) V.frontend.getInstanceProcAddr(V.instance, "vkGetPhysicalDeviceImageFormatProperties2");
+	PFN_vkGetPhysicalDeviceImageFormatProperties2 properties =
+	    V.getInstanceProcAddr ? (void*) V.getInstanceProcAddr(V.instance, "vkGetPhysicalDeviceImageFormatProperties2") : NULL;
 	PFN_vkGetMemoryFdKHR getFd = (void*) vkGetDeviceProcAddr(V.device, "vkGetMemoryFdKHR");
 	if (!properties || !getFd) { fprintf(stderr, "Vulkan image sharing: export functions unavailable\n"); return false; }
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	VkImageCreateFlags createFlags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 	VkPhysicalDeviceExternalImageFormatInfo external = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
 		.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
 	VkPhysicalDeviceImageFormatInfo2 query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &external,
 		.format = VK_FORMAT_R8G8B8A8_UNORM, .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_LINEAR,
-		.usage = usage, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
+		.usage = usage, .flags = createFlags };
 	VkExternalImageFormatProperties export = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
 	VkImageFormatProperties2 available = { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &export };
 	VkResult support = properties(V.gpu, &query, &available);
+	if (support != VK_SUCCESS || !(export.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
+		// Some mobile drivers (e.g. PowerVR) reject mutable/color-attachment linear images for dma-buf export.
+		usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		createFlags = 0;
+		query.usage = usage;
+		query.flags = createFlags;
+		export = (VkExternalImageFormatProperties) { .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
+		available = (VkImageFormatProperties2) { .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &export };
+		support = properties(V.gpu, &query, &available);
+	}
 	if (support != VK_SUCCESS || !(export.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
 		fprintf(stderr, "Vulkan image sharing: linear export unsupported (%d, features %u)\n", support, export.externalMemoryProperties.externalMemoryFeatures);
 		return false;
@@ -3252,7 +3293,7 @@ static bool sharedPictureMake(int index, unsigned width, unsigned height) {
 	VkExternalMemoryImageCreateInfo handles = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
 		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
 	VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &handles,
-		.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+		.flags = createFlags, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
 		.extent = { width, height, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
 		.tiling = VK_IMAGE_TILING_LINEAR, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
 	if (vkCreateImage(V.device, &info, NULL, &img->image) != VK_SUCCESS) { fprintf(stderr, "Vulkan image sharing: image creation failed\n"); return false; }
@@ -3305,7 +3346,9 @@ unsigned vkglFrontendFramebuffer(int width, int height) {
 		count += (int) (m & 1);
 	}
 	count = count ? count : 1;
-	V.pictureIndex = V.external && V.frontend.syncIndex ? (int) (V.frontend.syncIndex(V.frontend.handle) % (uint32_t) count) : 0;
+	V.pictureIndex = V.external && V.frontend.syncIndex ? (int) (V.frontend.syncIndex(V.frontend.handle) % (uint32_t) count)
+	               : !V.external                         ? (V.pictureIndex + 1) & 1
+	                                                     : 0;
 	// (the frontend may still be drawing the picture it was last given in this slot)
 	if (V.external && V.frontend.waitSyncIndex) {
 		V.frontend.waitSyncIndex(V.frontend.handle);
@@ -3366,6 +3409,43 @@ bool vkglPicture(VkImage* image, VkImageView* view, VkImageLayout* layout, VkIma
 	*info = (VkImageViewCreateInfo) { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img->image, VK_IMAGE_VIEW_TYPE_2D, img->format,
 		                              { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY },
 		                              { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+	return true;
+}
+
+bool vkglPictureShared(struct VkglSharedImage* out, unsigned* index) {
+	drain();
+	struct Img* img = &V.picture[V.pictureIndex];
+	if (!img->image || V.shareFailed) {
+		return false;
+	}
+	if (!sharedPictureMake(V.pictureIndex, (unsigned) img->width, (unsigned) img->height)) {
+		V.shareFailed = true;
+		return false;
+	}
+	VkCommandBuffer cb = transfer();
+	struct Img* target = &V.sharedPicture[V.pictureIndex].image;
+	touch(img), touch(target);
+	layoutTo(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	layoutTo(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	VkImageBlit blit = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+		.srcOffsets = { { 0, 0, 0 }, { img->width, img->height, 1 } },
+		.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+		.dstOffsets = { { 0, 0, 0 }, { img->width, img->height, 1 } } };
+	vkCmdBlitImage(cb, img->image, img->layout, target->image, target->layout, 1, &blit, VK_FILTER_NEAREST);
+	layoutTo(cb, target, VK_IMAGE_LAYOUT_GENERAL);
+	submit(true);
+	*out = (struct VkglSharedImage) {
+		.image = target->image,
+		.fd = V.sharedPicture[V.pictureIndex].fd,
+		.width = (unsigned) target->width,
+		.height = (unsigned) target->height,
+		.offset = V.sharedPicture[V.pictureIndex].layout.offset,
+		.pitch = V.sharedPicture[V.pictureIndex].layout.rowPitch,
+		.serial = V.sharedPicture[V.pictureIndex].serial,
+	};
+	if (index) {
+		*index = (unsigned) V.pictureIndex;
+	}
 	return true;
 }
 
