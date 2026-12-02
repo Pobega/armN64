@@ -23,6 +23,7 @@
 #include "paks.h"
 #include "stick.h"
 #include "vkpresent.h"
+#include "glpresent.h"
 
 #include <dirent.h>
 #ifndef __ANDROID__
@@ -305,6 +306,11 @@ static bool highLevel(void) {
 
 // Whether the GL renderer draws with Vulkan: in the frontend's Vulkan context.
 static bool vulkanContext;
+// Whether the GL renderer draws with the core's own Vulkan context, presented into a GL/GLES frontend.
+static bool vkOnGl;
+#ifdef ARMN64_VULKAN
+static unsigned vkOnGlFbo;
+#endif
 // Whether Renderer was Vulkan as the game loaded, and the notice that a switch waits for the game to be
 // opened again given.
 static bool loadedVulkan, rendererTold;
@@ -323,7 +329,7 @@ static const char* renderer(void) {
 // (beside a Vulkan frontend, say). With the renderer threads, the VI's filters use the GL context.
 static void chooseRenderer(void) {
 	hwWanted = strcmp(renderer(), "cpu") != 0 && (contextGiven || ownContext);
-	viInContext = contextGiven && !vulkanContext && strcmp(renderer(), "cpu") == 0;
+	viInContext = contextGiven && !vulkanContext && !vkOnGl && strcmp(renderer(), "cpu") == 0;
 }
 
 static const char* overclock(void) {
@@ -480,7 +486,7 @@ static const char* settings(const char* name) {
 	if (!strcmp(name, "N64_JIT") || !strcmp(name, "N64_RSPJIT")) {
 		return "1";
 	}
-	if ((!strcmp(name, "N64_RDP_GL") || !strcmp(name, "N64_RDP_GPU")) && vulkanContext) {
+	if ((!strcmp(name, "N64_RDP_GL") || !strcmp(name, "N64_RDP_GPU")) && (vulkanContext || vkOnGl)) {
 		return !strcmp(name, "N64_RDP_GL") && hwWanted && !strcmp(renderer(), "gl") ? "vk" : "0";
 	}
 	if (!strcmp(name, "N64_RDP_GL") || !strcmp(name, "N64_RDP_GPU")) {
@@ -795,13 +801,57 @@ static void glReady(void* (*getProc)(const char* name)) {
 	gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, presentTexture, 0);
 }
 
+static void rememberSettings(bool booted);
+
 // The frontend made the context (again): the renderer starts in it, and the picture's texture.
 static void hwReset(void) {
+#ifdef ARMN64_VULKAN
+	if (vkOnGl) {
+		char error[256] = "";
+		char msg[384];
+		if (vkglCreate(NULL, error, sizeof(error)) && glPresentReset(hwProc)) {
+			glReady(vkglProc);
+			snprintf(msg, sizeof(msg),
+			         glPresentShared() ? "Vulkan: rendering on %s, shared into GL frontend via dma-buf"
+			                           : "Vulkan: rendering on %s, uploading into GL frontend",
+			         vkglRenderer());
+			logMessage(RETRO_LOG_INFO, msg);
+			return;
+		}
+		snprintf(msg, sizeof(msg), "Vulkan on GL frontend unavailable (%s): falling back to GL", error[0] ? error : "init failed");
+		logMessage(RETRO_LOG_WARN, msg);
+		glPresentDestroy();
+		vkglDestroy();
+		vkOnGl = false;
+		glesUseVulkan(false);
+		chooseRenderer();
+		if (machine) {
+			rememberSettings(false);
+		}
+	}
+#endif
 	glesFrontend(hwProc);
 	glReady(hwProc);
 }
 
 static void hwDestroy(void) {
+#ifdef ARMN64_VULKAN
+	if (vkOnGl) {
+		if (machine && machine->glr) {
+			glrSync(machine);
+			glrDestroy(machine->glr);
+			machine->glr = NULL;
+		}
+		glPresentDestroy();
+		if (hwReady) {
+			gl.DeleteFramebuffers(1, &presentFramebuffer);
+			gl.DeleteTextures(1, &presentTexture);
+		}
+		hwReady = false;
+		vkglDestroy();
+		return;
+	}
+#endif
 	if (hwReady) {
 		gl.DeleteFramebuffers(1, &presentFramebuffer);
 		gl.DeleteTextures(1, &presentTexture);
@@ -1051,9 +1101,11 @@ static struct Crop overscan(int width, int height, int k) {
 static unsigned frontendFramebuffer(int width, int height, bool* flip) {
 	*flip = !vkFrontend;
 #ifdef ARMN64_VULKAN
-	if (vulkanContext) {
+	if (vulkanContext || vkOnGl) {
 		*flip = false;
-		return vkglFrontendFramebuffer(width, height);
+		unsigned const fbo = vkglFrontendFramebuffer(width, height);
+		vkOnGlFbo = fbo;
+		return fbo;
 	}
 #endif
 	return vkFrontend ? vkPresentTarget(width, height) : (unsigned) hw.get_current_framebuffer();
@@ -1071,6 +1123,8 @@ static void frontendShow(unsigned width, unsigned height) {
 		if (given) {
 			vulkan->set_image(vulkan->handle, &image, 0, NULL, vulkan->queue_index);
 		}
+	} else if (vkOnGl) {
+		given = glPresentShow(vkOnGlFbo, (unsigned) hw.get_current_framebuffer(), (int) width, (int) height, true);
 	}
 #endif
 	if (vkFrontend) {
@@ -1336,6 +1390,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 	vulkanContext = loadedVulkan && askVulkanContext();
 #endif
 	contextGiven = vulkanContext || askHardwareContext();
+#ifdef ARMN64_VULKAN
+	vkOnGl = loadedVulkan && !vulkanContext && contextGiven;
+#endif
 	if (!contextGiven) {
 		unsigned preferred = RETRO_HW_CONTEXT_NONE;
 		environment(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
